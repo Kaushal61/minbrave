@@ -52,6 +52,8 @@ jobs:
       - name: Unpack Inspect Repack Sign
         run: |
           BT="$ANDROID_HOME/build-tools/$(ls -v "$ANDROID_HOME/build-tools" | tail -n 1)"
+          PLAT="$ANDROID_HOME/platforms/$(ls -v "$ANDROID_HOME/platforms" | tail -n 1)/android.jar"
+          java -jar apktool.jar if "$PLAT"
           java -Xmx4g -jar apktool.jar d -s -f orig.apk -o dec
 
           python3 - << 'EOF'
@@ -108,7 +110,9 @@ jobs:
           open("report.txt", "w", encoding="utf-8").write("\n".join(out))
           EOF
 
-          java -Xmx4g -jar apktool.jar b dec -o raw.apk
+          cat report.txt
+          java -Xmx4g -jar apktool.jar b -a "$BT/aapt2" dec -o raw.apk 2>&1 | tee build.log
+          test -f raw.apk
           "$BT/zipalign" -p -f 4 raw.apk aligned.apk
           keytool -genkeypair -v -keystore test.jks -alias k -keyalg RSA -keysize 2048 -validity 3650 \
             -storepass 123456 -keypass 123456 -dname "CN=B"
@@ -119,9 +123,12 @@ jobs:
           cat report.txt
 
       - name: Upload Stage 1 Output
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: stage1-out
+          if-no-files-found: ignore
           path: |
             brave-stage1.apk
             report.txt
+            build.log
