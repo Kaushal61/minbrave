@@ -115,6 +115,87 @@ jobs:
           open("report.txt", "w", encoding="utf-8").write("\n".join(out))
           EOF
 
+          python3 - << 'EOF'
+          import os, re, shutil
+
+          saved = 0
+          pak_del = val_del = bin_del = 0
+
+          # 1. Extra languages (.pak) hatao, sirf English rakho
+          for root, _, fns in os.walk("dec"):
+              if "locales" not in root.replace("\\", "/").lower():
+                  continue
+              for fn in fns:
+                  if fn.endswith(".pak") and not re.match(r"^en($|[-_.])", fn.lower()):
+                      p = os.path.join(root, fn)
+                      saved += os.path.getsize(p)
+                      os.remove(p)
+                      pak_del += 1
+
+          # 2. Extra languages (values-*) hatao, default aur English safe rakho
+          for root, dirs, _ in os.walk("dec"):
+              if os.path.basename(root) != "res":
+                  continue
+              for d in list(dirs):
+                  if not d.startswith("values-"):
+                      continue
+                  q0 = d[7:].split("-")[0]
+                  is_non_en = (
+                      (re.fullmatch(r"[a-z]{2}", q0) and q0 != "en")
+                      or q0 == "fil"
+                      or (q0.startswith("b+") and not q0.startswith("b+en"))
+                  )
+                  dp = os.path.join(root, d)
+                  if is_non_en and not os.path.exists(os.path.join(dp, "public.xml")):
+                      for r2, _, fs2 in os.walk(dp):
+                          for f2 in fs2:
+                              saved += os.path.getsize(os.path.join(r2, f2))
+                      shutil.rmtree(dp)
+                      dirs.remove(d)
+                      val_del += 1
+
+          # 3. Brave VPN aur crash-report file hatao
+          drop_files = {"libwg-go.so", "unwind_cfi_32_v2"}
+          for root, _, fns in os.walk("dec"):
+              for fn in fns:
+                  if fn in drop_files:
+                      p = os.path.join(root, fn)
+                      saved += os.path.getsize(p)
+                      os.remove(p)
+                      bin_del += 1
+
+          # 4. Background kachra (VPN, Playlist, Widgets, Firebase, Crash upload, Onboarding) band karo
+          bloat = (
+              "WireguardService", "GoBackend$VpnService", "TimerVpnActionReceiver", "DisconnectVpnBroadcastReceiver",
+              "HlsService", "VideoPlaybackService",
+              "QuickActionSearchAndBookmarkWidget", "BookmarkWidgetService", "BookmarkThumbnailWidgetProvider", "SearchWidgetProvider",
+              "ChromeMinidumpUploadJobService", "MinidumpUploadService", "TracingNotificationService",
+              "ChromeGcmListenerService", "GCMBackgroundService", "InvalidationGcmUpstreamSender",
+              "FirebaseMessagingService", "FirebaseInstanceIdReceiver", "ComponentDiscoveryService",
+              "TransportBackendDiscovery", "JobInfoSchedulerService", "AlarmManagerSchedulerBroadcastReceiver",
+              "MlKitComponentDiscoveryService", "MediaIntentReceiver",
+              "BraveOnboardingNotification", "RetentionNotificationPublisher",
+              "AnnouncementNotificationManager$Receiver", "DataSharingNotificationManager$Receiver",
+              "SendTabToSelfNotificationReceiver", "PaymentDetailsUpdateService", "SmsFetcherMessageHandler$NotificationReceiver",
+          )
+          mpath = "dec/AndroidManifest.xml"
+          mtxt = open(mpath, encoding="utf-8").read()
+          m_del = 0
+          def strip_tag(m):
+              global m_del
+              block = m.group(0)
+              nm = re.search(r'android:name="([^"]+)"', block)
+              if nm and any(b in nm.group(1) for b in bloat):
+                  m_del += 1
+                  return ""
+              return block
+          mtxt = re.sub(r'\s*<(service|receiver)\b[^<>]*?(?:/>|>.*?</\1>)', strip_tag, mtxt, flags=re.S)
+          open(mpath, "w", encoding="utf-8").write(mtxt)
+
+          with open("report.txt", "a", encoding="utf-8") as f:
+              f.write(f"\n=== STAGE 2 DIET ===\nLocales removed: {pak_del} | Values dirs removed: {val_del} | Bins removed: {bin_del} | Manifest items removed: {m_del}\n")
+          EOF
+
           cat report.txt
           java -Xmx4g -jar apkeditor.jar b -f -i dec -o raw.apk 2>&1 | tee -a build.log
           test -f raw.apk
@@ -122,18 +203,18 @@ jobs:
           keytool -genkeypair -v -keystore test.jks -alias k -keyalg RSA -keysize 2048 -validity 3650 \
             -storepass 123456 -keypass 123456 -dname "CN=B"
           "$BT/apksigner" sign --ks test.jks --ks-pass pass:123456 --key-pass pass:123456 \
-            --v1-signing-enabled true --v2-signing-enabled true --out brave-stage1.apk aligned.apk
+            --v1-signing-enabled true --v2-signing-enabled true --out brave-stage2.apk aligned.apk
 
-          echo "REPACK APK SIZE: $(du -h brave-stage1.apk | cut -f1)" >> report.txt
+          echo "STAGE 2 APK SIZE: $(du -h brave-stage2.apk | cut -f1)" >> report.txt
           cat report.txt
 
-      - name: Upload Stage 1 Output
+      - name: Upload Stage 2 Output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stage1-out
+          name: stage2-out
           if-no-files-found: ignore
           path: |
-            brave-stage1.apk
+            brave-stage2.apk
             report.txt
             build.log
