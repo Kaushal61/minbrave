@@ -91,19 +91,22 @@ jobs:
           out.append(f"Package: {pkg.group(1) if pkg else 'unknown'}")
           out.append(f"App Tag: {app.group(0) if app else 'unknown'}")
 
-          svcs = re.findall(r'<service[^>]+android:name="([^"]+)"', manifest)
-          rcvs = re.findall(r'<receiver[^>]+android:name="([^"]+)"', manifest)
-          out.append(f"Services ({len(svcs)}): " + ", ".join(svcs[:40]))
-          out.append(f"Receivers ({len(rcvs)}): " + ", ".join(rcvs[:40]))
+          svcs = re.findall(r'<service[^>]+?:name="([^"]+)"', manifest)
+          rcvs = re.findall(r'<receiver[^>]+?:name="([^"]+)"', manifest)
+          out.append(f"Services ({len(svcs)}): " + ", ".join(svcs[:60]))
+          out.append(f"Receivers ({len(rcvs)}): " + ", ".join(rcvs[:60]))
 
-          keys = ("toolbar", "omnibox", "location_bar", "ntp", "new_tab", "brave", "bottom", "menu", "main", "compositor")
+          pats = ("ToolbarPhone", "BraveToolbar", "UrlBar", "LocationBar", "NewTabPage", "BraveNewTabPage", "CompositorViewHolder", "ControlContainer", "BottomControls")
           layouts = []
           for root, _, fns in os.walk("dec/res"):
               if "layout" not in os.path.basename(root):
                   continue
               for fn in sorted(fns):
-                  if any(k in fn.lower() for k in keys):
-                      layouts.append(f"{os.path.basename(root)}/{fn}")
+                  p = os.path.join(root, fn)
+                  txt = open(p, encoding="utf-8", errors="ignore").read()
+                  hits = [k for k in pats if k in txt]
+                  if hits:
+                      layouts.append(f"{os.path.basename(root)}/{fn} -> {','.join(hits)}")
           out.append(f"\n=== KEY LAYOUTS ({len(layouts)}) ===")
           out.extend(layouts[:120])
 
@@ -111,7 +114,7 @@ jobs:
           EOF
 
           cat report.txt
-          java -Xmx4g -jar apktool.jar b -a "$BT/aapt2" dec -o raw.apk 2>&1 | tee build.log
+          java -Xmx4g -jar apktool.jar b --aapt "$BT/aapt2" dec -o raw.apk 2>&1 | tee build.log
           test -f raw.apk
           "$BT/zipalign" -p -f 4 raw.apk aligned.apk
           keytool -genkeypair -v -keystore test.jks -alias k -keyalg RSA -keysize 2048 -validity 3650 \
