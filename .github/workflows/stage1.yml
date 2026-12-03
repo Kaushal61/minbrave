@@ -1,6 +1,7 @@
 name: Stage 1 Inspect and Repack
 
 on:
+  push:
   workflow_dispatch:
 
 jobs:
