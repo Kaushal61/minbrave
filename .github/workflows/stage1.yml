@@ -196,6 +196,148 @@ jobs:
               f.write(f"\n=== STAGE 2 DIET ===\nLocales removed: {pak_del} | Values dirs removed: {val_del} | Bins removed: {bin_del} | Manifest items removed: {m_del}\n")
           EOF
 
+          python3 - << 'EOF'
+          import os, re
+          import xml.etree.ElementTree as ET
+
+          ANDR = "http://schemas.android.com/apk/res/android"
+          A = "{" + ANDR + "}"
+          ET.register_namespace("android", ANDR)
+          ET.register_namespace("app", "http://schemas.android.com/apk/res-auto")
+          ET.register_namespace("tools", "http://schemas.android.com/tools")
+
+          # 1. Saare layout XMLs load karo
+          layouts = {}
+          name_to_paths = {}
+          for root, _, fns in os.walk("dec"):
+              if not os.path.basename(root).startswith("layout"):
+                  continue
+              for fn in fns:
+                  if not fn.endswith(".xml"):
+                      continue
+                  p = os.path.join(root, fn)
+                  raw = open(p, encoding="utf-8", errors="ignore").read()
+                  for pfx, uri in re.findall(r'xmlns:([A-Za-z0-9_.-]+)="([^"]+)"', raw):
+                      ET.register_namespace(pfx, uri)
+                  try:
+                      tree = ET.parse(p)
+                  except Exception:
+                      continue
+                  layouts[p] = tree
+                  lname = os.path.splitext(fn)[0]
+                  name_to_paths.setdefault(lname, []).append(p)
+
+          def ref_layout(el):
+              v = el.get("layout") or el.get(A + "layout") or ""
+              m = re.match(r"@layout/(.+)", v)
+              return m.group(1) if m else None
+
+          # 2. Pata lagao kaunse layouts UrlBar tak jaate hain (inko safe rakhna hai)
+          has_urlbar = set()
+          for p, tree in layouts.items():
+              if any("UrlBar" in el.tag for el in tree.getroot().iter()):
+                  has_urlbar.add(p)
+
+          changed = True
+          while changed:
+              changed = False
+              for p, tree in layouts.items():
+                  if p in has_urlbar:
+                      continue
+                  for el in tree.getroot().iter():
+                      rl = ref_layout(el)
+                      if rl and any(rp in has_urlbar for rp in name_to_paths.get(rl, [])):
+                          has_urlbar.add(p)
+                          changed = True
+                          break
+
+          def elem_has_urlbar(el):
+              if "UrlBar" in el.tag:
+                  return True
+              rl = ref_layout(el)
+              if rl and any(rp in has_urlbar for rp in name_to_paths.get(rl, [])):
+                  return True
+              return any(elem_has_urlbar(c) for c in el)
+
+          def collapse(el):
+              if el.tag not in ("merge", "requestFocus", "tag"):
+                  el.set(A + "visibility", "gone")
+                  el.set(A + "layout_width", "0dp")
+                  el.set(A + "layout_height", "0dp")
+                  el.set(A + "minWidth", "0dp")
+                  el.set(A + "minHeight", "0dp")
+                  el.set(A + "padding", "0dp")
+                  for k in ("paddingStart", "paddingEnd", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom",
+                            "layout_margin", "layout_marginStart", "layout_marginEnd", "layout_marginLeft", "layout_marginRight"):
+                      el.attrib.pop(A + k, None)
+                  el.set(A + "layout_margin", "0dp")
+                  el.attrib.pop(A + "layout_weight", None)
+                  el.set(A + "alpha", "0")
+              for c in el:
+                  collapse(c)
+
+          def keep_only_urlbar(el):
+              for c in el:
+                  if elem_has_urlbar(c):
+                      if "LocationBar" in c.tag or "UrlBar" in c.tag:
+                          c.set(A + "layout_marginStart", "4dp")
+                          c.set(A + "layout_marginEnd", "4dp")
+                          c.set(A + "layout_marginLeft", "4dp")
+                          c.set(A + "layout_marginRight", "4dp")
+                          c.set(A + "layout_alignWithParentIfMissing", "true")
+                      keep_only_urlbar(c)
+                  else:
+                      collapse(c)
+
+          hide_tags = (
+              "ToggleTabStackButton", "MenuButton", "HomeButton",
+              "BottomToolbar", "BottomControls", "ScrollingBottomView", "BraveBottom",
+              "TabStrip", "TabGroupUi", "BraveShields", "BraveRewards", "BraveLeo"
+          )
+
+          modified = []
+          for p, tree in layouts.items():
+              root = tree.getroot()
+              all_tags = [el.tag for el in root.iter()]
+              tag_blob = " ".join(all_tags)
+              touched = False
+
+              # A. Toolbar aur LocationBar se UrlBar ke alawa har button/icon hatao
+              if "CompositorViewHolder" not in tag_blob:
+                  if any(k in tag_blob for k in ("ToolbarPhone", "BraveToolbar", "LocationBar", "UrlBar")):
+                      for el in root.iter():
+                          if any(k in el.tag for k in ("ToolbarPhone", "BraveToolbar")):
+                              for k in ("paddingStart", "paddingEnd", "paddingLeft", "paddingRight"):
+                                  el.set(A + k, "4dp")
+                      keep_only_urlbar(root)
+                      touched = True
+
+              # B. Home / New Tab Page ko bilkul plain white khali karo
+              if "CompositorViewHolder" not in tag_blob and any(k in tag_blob for k in ("NewTabPage", "BraveNewTabPage")):
+                  if root.tag != "merge":
+                      root.set(A + "background", "#FFFFFFFF")
+                  for c in root:
+                      if not elem_has_urlbar(c):
+                          collapse(c)
+                  touched = True
+
+              # C. Bottom bar, Tabs button, 3-dot menu jahan bhi hon unhe gayab karo
+              for el in root.iter():
+                  if any(h in el.tag for h in hide_tags) and not elem_has_urlbar(el):
+                      collapse(el)
+                      touched = True
+
+              if touched:
+                  tree.write(p, encoding="utf-8", xml_declaration=True)
+                  rel = os.path.relpath(p, "dec")
+                  modified.append(f"{rel} ({root.tag})")
+
+          with open("report.txt", "a", encoding="utf-8") as f:
+              f.write(f"\n=== STAGE 3 UI WIPE ({len(modified)} layouts) ===\n")
+              for m in sorted(modified)[:60]:
+                  f.write(m + "\n")
+          EOF
+
           cat report.txt
           java -Xmx4g -jar apkeditor.jar b -f -i dec -o raw.apk 2>&1 | tee -a build.log
           test -f raw.apk
@@ -203,18 +345,18 @@ jobs:
           keytool -genkeypair -v -keystore test.jks -alias k -keyalg RSA -keysize 2048 -validity 3650 \
             -storepass 123456 -keypass 123456 -dname "CN=B"
           "$BT/apksigner" sign --ks test.jks --ks-pass pass:123456 --key-pass pass:123456 \
-            --v1-signing-enabled true --v2-signing-enabled true --out brave-stage2.apk aligned.apk
+            --v1-signing-enabled true --v2-signing-enabled true --out brave-stage3.apk aligned.apk
 
-          echo "STAGE 2 APK SIZE: $(du -h brave-stage2.apk | cut -f1)" >> report.txt
+          echo "STAGE 3 APK SIZE: $(du -h brave-stage3.apk | cut -f1)" >> report.txt
           cat report.txt
 
-      - name: Upload Stage 2 Output
+      - name: Upload Stage 3 Output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stage2-out
+          name: stage3-out
           if-no-files-found: ignore
           path: |
-            brave-stage2.apk
+            brave-stage3.apk
             report.txt
             build.log
