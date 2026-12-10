@@ -1,382 +1,53 @@
-name: Step 1 Inspect-Only Audit
+name: Generate Persistent Keystore
 
 on:
   push:
-    paths:
-      - ".github/workflows/step1-inspect.yml"
   workflow_dispatch:
 
 jobs:
-  inspect:
+  gen-keystore:
     runs-on: ubuntu-latest
     steps:
-      - name: Fetch Brave Beta 32-bit and APKEditor
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Generate 27-Year Persistent Keystore
         run: |
-          python3 - << 'EOF'
-          import json, os, urllib.request
+          KEY_ALIAS="brave_release_key"
+          KEYSTORE_PASS=$(openssl rand -hex 16)
+          KEY_PASS=$(openssl rand -hex 16)
 
-          headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "gh-action"}
+          keytool -genkeypair -v \
+            -keystore release.jks \
+            -storetype PKCS12 \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$KEYSTORE_PASS" \
+            -keypass "$KEY_PASS" \
+            -dname "CN=BraveCustom, OU=Personal, O=Personal, L=Local, ST=Local, C=IN" \
+            >/dev/null 2>&1
 
-          def get_json(url):
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req) as r:
-                  return json.loads(r.read().decode())
+          B64=$(base64 -w 0 release.jks)
 
-          at = get_json("https://api.github.com/repos/REAndroid/APKEditor/releases/latest")
-          at_url = next(a["browser_download_url"] for a in at["assets"] if a["name"].endswith(".jar"))
-          open("apkeditor_url.txt", "w").write(at_url)
+          cat << EOF > keystore-secrets.txt
+          1) Secret Name: KEY_ALIAS
+          $KEY_ALIAS
 
-          rels = get_json("https://api.github.com/repos/brave/brave-browser/releases?per_page=40")
-          apk_url = apk_name = rel_tag = None
-          for r in rels:
-              title = (r.get("name") or "") + " " + (r.get("tag_name") or "")
-              if "beta" not in title.lower():
-                  continue
-              for a in r.get("assets", []):
-                  n = a["name"].lower()
-                  if n.endswith(".apk") and "monoarm" in n and "64" not in n and "x86" not in n:
-                      apk_url, apk_name, rel_tag = a["browser_download_url"], a["name"], r["tag_name"]
-                      break
-              if apk_url:
-                  break
-          if not apk_url:
-              raise SystemExit("Brave Beta 32-bit APK not found in recent 40 releases")
-          open("brave_meta.txt", "w").write(f"{rel_tag}\n{apk_name}\n{apk_url}\n")
-          print("Selected:", rel_tag, apk_name)
-          EOF
-          curl -fL "$(cat apkeditor_url.txt)" -o apkeditor.jar
-          curl -fL "$(sed -n '3p' brave_meta.txt)" -o orig.apk
+          2) Secret Name: KEYSTORE_PASS
+          $KEYSTORE_PASS
 
-      - name: Unpack XML/Resources (Keep Raw DEX for Fast Audit)
-        run: |
-          DEX_FLAG=""
-          if java -jar apkeditor.jar d -h 2>&1 | grep -q -- "-dex"; then DEX_FLAG="-dex"; fi
-          java -Xmx4g -jar apkeditor.jar d -f $DEX_FLAG -i orig.apk -o dec 2>&1 | tee unpack.log
+          3) Secret Name: KEY_PASS
+          $KEY_PASS
 
-      - name: Run Full Forensic Audit
-        run: |
-          python3 - << 'EOF'
-          import os, re, struct, zipfile
-          import xml.etree.ElementTree as ET
-          from collections import defaultdict
-
-          meta = open("brave_meta.txt").read().splitlines()
-
-          # =========================================================
-          # 1. AUDIT SUMMARY: SIZE, STORE/DEFL, LOCALES, DENSITIES, MANIFEST
-          # =========================================================
-          s_out = [
-              f"RELEASE: {meta[0]} | ASSET: {meta[1]}",
-              f"ORIG APK SIZE: {os.path.getsize('orig.apk') / 1048576:.2f} MB",
-          ]
-
-          folders = defaultdict(lambda: [0, 0, 0])
-          store_stats = defaultdict(lambda: [0, 0, 0, 0])  # [store_cnt, store_bytes, defl_cnt, defl_bytes]
-          top_files = []
-          with zipfile.ZipFile("orig.apk") as z:
-              for info in z.infolist():
-                  fn = info.filename
-                  top = fn.split("/")[0] if "/" in fn else "(root)"
-                  folders[top][0] += info.compress_size
-                  folders[top][1] += info.file_size
-                  folders[top][2] += 1
-                  top_files.append((info.compress_size, info.file_size, info.compress_type, fn))
-
-                  ext = os.path.splitext(fn)[1].lower()
-                  if ext in (".so", ".pak", ".dex", ".arsc", ".dat", ".bin"):
-                      idx = 0 if info.compress_type == 0 else 2
-                      store_stats[ext][idx] += 1
-                      store_stats[ext][idx + 1] += info.file_size
-
-          s_out.append("\n=== FOLDER BREAKDOWN (Comp / Uncomp / Files) ===")
-          for k, v in sorted(folders.items(), key=lambda x: -x[1][1]):
-              s_out.append(f"{k:18s} {v[0]/1048576:7.2f} MB / {v[1]/1048576:7.2f} MB ({v[2]})")
-
-          s_out.append("\n=== COMPRESSION AUDIT (STORE vs DEFL for RAM mmap parity) ===")
-          for ext, v in sorted(store_stats.items()):
-              s_out.append(
-                  f"{ext:6s} | STORE: {v[0]:3d} ({v[1]/1048576:6.2f} MB) | DEFL: {v[2]:3d} ({v[3]/1048576:6.2f} MB)"
-              )
-
-          s_out.append("\n=== TOP 30 LARGEST FILES ===")
-          for c, u, t, fn in sorted(top_files, key=lambda x: -x[1])[:30]:
-              ct = "STORE" if t == 0 else "DEFL"
-              s_out.append(f"{c/1048576:6.2f} / {u/1048576:6.2f} MB [{ct}] {fn}")
-
-          # Locale audit (.pak & values-*) — Single Mandatory US English only
-          pak_keep, pak_drop = [], []
-          for root, _, fns in os.walk("dec"):
-              if "locales" not in root.replace("\\", "/").lower():
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".pak"):
-                      continue
-                  sz = os.path.getsize(os.path.join(root, fn))
-                  low = fn.lower()
-                  if re.match(r"^en(-us)?(\.pak$|_)", low) or low in ("en-us.pak", "en.pak"):
-                      pak_keep.append((fn, sz))
-                  else:
-                      pak_drop.append((fn, sz))
-
-          val_keep, val_drop = [], []
-          for root, dirs, _ in os.walk("dec"):
-              if os.path.basename(root) != "res":
-                  continue
-              for d in sorted(dirs):
-                  if not d.startswith("values-"):
-                      continue
-                  dp = os.path.join(root, d)
-                  sz = sum(os.path.getsize(os.path.join(r2, f2)) for r2, _, fs2 in os.walk(dp) for f2 in fs2)
-                  q0 = d[7:].split("-")[0]
-                  is_lang = (
-                      bool(re.fullmatch(r"[a-z]{2}", q0))
-                      or q0 == "fil"
-                      or q0.startswith("b+")
-                  )
-                  has_pub = os.path.exists(os.path.join(dp, "public.xml"))
-                  if is_lang and not has_pub:
-                      val_drop.append((d, sz))
-                  else:
-                      val_keep.append((d, sz))
-
-          s_out.append("\n=== LOCALE AUDIT (Single US English Mandatory Only) ===")
-          s_out.append(f".pak KEEP ({len(pak_keep)}, {sum(x[1] for x in pak_keep)/1048576:.2f} MB): " + ", ".join(x[0] for x in pak_keep))
-          s_out.append(f".pak DROP ({len(pak_drop)}, {sum(x[1] for x in pak_drop)/1048576:.2f} MB) | e.g. en-GB/en-IN/hi included: " +
-                       ", ".join(x[0] for x in pak_drop if re.match(r"^(en|hi)", x[0].lower())))
-          s_out.append(f"values-* LANG DROP ({len(val_drop)}, {sum(x[1] for x in val_drop)/1048576:.2f} MB)")
-          s_out.append(f"values-* NON-LANG/PUBLIC KEEP ({len(val_keep)}, {sum(x[1] for x in val_keep)/1048576:.2f} MB)")
-
-          # Density audit (Redmi 9A = xhdpi)
-          dens_stats = defaultdict(lambda: [0, 0])
-          ALL_D = {"ldpi", "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi", "tvdpi", "nodpi", "anydpi"}
-          for root, dirs, _ in os.walk("dec"):
-              if os.path.basename(root) != "res":
-                  continue
-              for d in dirs:
-                  parts = d.split("-")
-                  if parts[0] not in ("drawable", "mipmap"):
-                      continue
-                  dens = next((q for q in parts[1:] if q in ALL_D), "(default)")
-                  dp = os.path.join(root, d)
-                  for fn in os.listdir(dp):
-                      fp = os.path.join(dp, fn)
-                      if os.path.isfile(fp):
-                          dens_stats[dens][0] += 1
-                          dens_stats[dens][1] += os.path.getsize(fp)
-
-          s_out.append("\n=== DENSITY AUDIT (Redmi 9A target: xhdpi + default/nodpi/anydpi) ===")
-          for k, v in sorted(dens_stats.items(), key=lambda x: -x[1][1]):
-              s_out.append(f"{k:12s} : {v[0]:5d} files | {v[1]/1048576:6.2f} MB")
-
-          # Manifest audit
-          mpath = "dec/AndroidManifest.xml"
-          mtxt = open(mpath, encoding="utf-8", errors="ignore").read()
-          pkg = re.search(r'package="([^"]+)"', mtxt)
-          app = re.search(r'<application[^>]+>', mtxt)
-          svcs = re.findall(r'<service[^>]+?:name="([^"]+)"', mtxt)
-          rcvs = re.findall(r'<receiver[^>]+?:name="([^"]+)"', mtxt)
-          provs = re.findall(r'<provider[^>]+?:name="([^"]+)"', mtxt)
-          shortcuts = re.findall(r'android\.app\.shortcuts[^>]+resource="([^"]+)"', mtxt)
-
-          s_out.append("\n=== MANIFEST ===")
-          s_out.append(f"Package: {pkg.group(1) if pkg else 'unknown'}")
-          s_out.append(f"App Tag: {app.group(0) if app else 'unknown'}")
-          s_out.append(f"Launcher Shortcuts XML: {shortcuts}")
-          s_out.append(f"\nServices ({len(svcs)}):\n  " + "\n  ".join(sorted(set(svcs))))
-          s_out.append(f"\nReceivers ({len(rcvs)}):\n  " + "\n  ".join(sorted(set(rcvs))))
-          s_out.append(f"\nProviders ({len(provs)}):\n  " + "\n  ".join(sorted(set(provs))))
-
-          open("audit_summary.txt", "w", encoding="utf-8").write("\n".join(s_out) + "\n")
-
-          # =========================================================
-          # 2. PREFERENCES & SHORTCUTS XML AUDIT
-          # =========================================================
-          def clean_tag(t):
-              return t.split("}")[-1] if "}" in t else t
-
-          def clean_attrs(el):
-              out = {}
-              for k, v in el.attrib.items():
-                  ck = k.split("}")[-1] if "}" in k else k
-                  if ck in ("key", "title", "summary", "fragment", "defaultValue", "entries", "entryValues", "shortcutId", "shortcutShortLabel", "action", "targetClass"):
-                      out[ck] = v
-              return out
-
-          p_out = []
-          for root, _, fns in os.walk("dec"):
-              bn = os.path.basename(root)
-              if not bn.startswith("xml"):
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".xml"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  raw = open(fp, encoding="utf-8", errors="ignore").read()
-                  if not any(w in raw for w in ("Preference", "shortcut", "Brave", "brave", "Shield", "Download", "Media", "Language", "Appearance", "Accessibility", "Privacy", "Search")):
-                      continue
-                  rel = os.path.relpath(fp, "dec")
-                  p_out.append(f"\n--- {rel} ---")
-                  try:
-                      tr = ET.parse(fp)
-                      for el in tr.getroot().iter():
-                          at = clean_attrs(el)
-                          if at:
-                              p_out.append(f"  <{clean_tag(el.tag)}> " + " | ".join(f"{k}={v}" for k, v in at.items()))
-                  except Exception as ex:
-                      p_out.append(f"  [XML PARSE ERR: {ex}]")
-
-          open("audit_prefs.txt", "w", encoding="utf-8").write("\n".join(p_out) + "\n")
-
-          # =========================================================
-          # 3. MENUS & KEY UI LAYOUTS AUDIT (3-Dot Menu, URL Bar Icons, NTP, Toolbar)
-          # =========================================================
-          ml_out = ["=== MENUS (res/menu*) ==="]
-          for root, _, fns in os.walk("dec"):
-              if not os.path.basename(root).startswith("menu"):
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".xml"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  rel = os.path.relpath(fp, "dec")
-                  ml_out.append(f"\n--- {rel} ---")
-                  try:
-                      tr = ET.parse(fp)
-                      for el in tr.getroot().iter():
-                          t = clean_tag(el.tag)
-                          if t == "item":
-                              aid = next((v for k, v in el.attrib.items() if k.endswith("}id") or k == "id"), "")
-                              ttl = next((v for k, v in el.attrib.items() if k.endswith("}title") or k == "title"), "")
-                              ml_out.append(f"  item: id={aid} | title={ttl}")
-                  except Exception as ex:
-                      ml_out.append(f"  [ERR: {ex}]")
-
-          ml_out.append("\n=== KEY LAYOUTS (URL Bar, StatusView/Favicon, Omnibox Suggestions, Toolbar, NTP, FirstRun) ===")
-          ly_kw = (
-              "url_bar", "location_bar", "status_view", "omnibox", "suggestion",
-              "toolbar", "new_tab", "ntp", "first_run", "fre_", "brave_origin",
-              "brave_p3a", "brave_stats", "brave_news", "brave_leo", "brave_rewards",
-              "brave_wallet", "brave_shields", "onboarding", "bottom_toolbar"
-          )
-          for root, _, fns in os.walk("dec"):
-              bn = os.path.basename(root)
-              if not bn.startswith("layout"):
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".xml"):
-                      continue
-                  low = fn.lower()
-                  fp = os.path.join(root, fn)
-                  raw = open(fp, encoding="utf-8", errors="ignore").read()
-                  match_fn = any(k in low for k in ly_kw)
-                  match_tag = any(k in raw for k in ("UrlBar", "LocationBar", "StatusView", "BraveToolbar", "BraveNewTabPage", "BraveRewards", "BraveLeo"))
-                  if not (match_fn or match_tag):
-                      continue
-                  rel = os.path.relpath(fp, "dec")
-                  ml_out.append(f"\n--- {rel} ---")
-                  try:
-                      tr = ET.parse(fp)
-                      for el in tr.getroot().iter():
-                          aid = next((v for k, v in el.attrib.items() if k.endswith("}id") or k == "id"), "")
-                          lay = next((v for k, v in el.attrib.items() if k.endswith("}layout") or k == "layout"), "")
-                          src = next((v for k, v in el.attrib.items() if k.endswith("}src") or k.endswith("}srcCompat")), "")
-                          if aid or lay or any(w in el.tag for w in ("UrlBar", "LocationBar", "Status", "Brave", "Toolbar", "Image", "CheckBox", "Switch", "Button")):
-                              ml_out.append(f"  <{clean_tag(el.tag)}> id={aid} layout={lay} src={src}")
-                  except Exception as ex:
-                      ml_out.append(f"  [ERR: {ex}]")
-
-          open("audit_menus_layouts.txt", "w", encoding="utf-8").write("\n".join(ml_out) + "\n")
-
-          # =========================================================
-          # 4. FAST RAW DEX AUDIT (Zero-OOM Class & Pref-Key Extractor)
-          # =========================================================
-          def parse_dex(data):
-              if len(data) < 112 or not data.startswith(b"dex\n"):
-                  return [], []
-              str_cnt, str_off, typ_cnt, typ_off = struct.unpack_from("<IIII", data, 56)
-              cls_cnt, cls_off = struct.unpack_from("<II", data, 96)
-              n = len(data)
-              strings = []
-              for i in range(str_cnt):
-                  off = struct.unpack_from("<I", data, str_off + i * 4)[0]
-                  p = off
-                  while p < n and (data[p] & 0x80):
-                      p += 1
-                  p += 1
-                  end = data.find(b"\x00", p)
-                  if end < 0:
-                      end = n
-                  strings.append(data[p:end].decode("utf-8", errors="ignore"))
-              classes = []
-              for i in range(cls_cnt):
-                  cidx = struct.unpack_from("<I", data, cls_off + i * 32)[0]
-                  if cidx < typ_cnt:
-                      didx = struct.unpack_from("<I", data, typ_off + cidx * 4)[0]
-                      if didx < len(strings):
-                          classes.append(strings[didx])
-              return classes, strings
-
-          cls_kw = re.compile(
-              r"(FirstRun|Fre[A-Z]|Onboarding|P3a|BraveOrigin|AppMenuProperties|BraveTabbedAppMenu|"
-              r"BraveMainPreferences|BravePrivacy|BraveShields|BraveMedia|BraveDownload|"
-              r"BraveAppearance|BraveAccessibility|BraveLanguage|BraveTranslate|BraveLeo|"
-              r"BraveWallet|BraveNews|BraveRewards|BraveVpn|BraveStats|Youtube|Playables|"
-              r"StatusMediator|StatusView|BaseSuggestionView|Omnibox|BraveHomepage|BraveNewTab|"
-              r"ChromeSharedPreferences|BravePreferenceKeys)",
-              re.I,
-          )
-          str_kw = re.compile(
-              r"^(brave\.[a-z0-9_.\-]+|Chrome\.[A-Za-z0-9_.\-]+|p3a_[a-z0-9_]+|use_brave_translate|"
-              r"background_video_playback|open_youtube_links|block_youtube|playables|widevine|"
-              r"web_discovery|ntp_background|sponsored_images|brave_origin|shred|autocomplete|"
-              r"parallel_downloading|ask_for_download|auto_open_pdf|show_download_progress|"
-              r"first_run|onboarding|p3a_enabled|crash_report|daily_usage|brave_news|brave_leo|"
-              r"brave_wallet|brave_rewards|brave_vpn|unstoppable|ens_|sns_|de_amp|debouncing|"
-              r"do_not_track|safe_browsing|fingerprinting|webrtc)[a-z0-9_.\-]*$",
-              re.I,
-          )
-
-          all_cls = set()
-          all_str = set()
-          dex_count = 0
-          with zipfile.ZipFile("orig.apk") as z:
-              for fn in sorted(z.namelist()):
-                  if fn.endswith(".dex"):
-                      dex_count += 1
-                      cs, ss = parse_dex(z.read(fn))
-                      for c in cs:
-                          if cls_kw.search(c):
-                              all_cls.add(f"{fn}: {c}")
-                      for s in ss:
-                          if 4 <= len(s) <= 90 and str_kw.search(s):
-                              all_str.add(s)
-
-          d_out = [
-              f"DEX FILES SCANNED: {dex_count}",
-              f"\n=== MATCHED CLASSES ({len(all_cls)}) ===",
-              *sorted(all_cls),
-              f"\n=== MATCHED PREFERENCE / FEATURE KEYS ({len(all_str)}) ===",
-              *sorted(all_str),
-          ]
-          open("audit_dex.txt", "w", encoding="utf-8").write("\n".join(d_out) + "\n")
-
-          print("=== AUDIT COMPLETE ===")
-          for fn in ("audit_summary.txt", "audit_prefs.txt", "audit_menus_layouts.txt", "audit_dex.txt"):
-              print(f"{fn}: {os.path.getsize(fn)/1024:.1f} KB")
+          4) Secret Name: KEYSTORE_B64
+          $B64
           EOF
 
-          cat audit_summary.txt
+          rm -f release.jks
+          echo "Done. Download the keystore-secrets artifact."
 
-      - name: Upload Step 1 Audit Reports (Text Only)
-        if: always()
+      - name: Upload Keystore Secrets File
         uses: actions/upload-artifact@v4
         with:
-          name: step1-audit-reports
-          if-no-files-found: ignore
-          path: |
-            audit_summary.txt
-            audit_prefs.txt
-            audit_menus_layouts.txt
-            audit_dex.txt
+          name: keystore-secrets
+          path: keystore-secrets.txt
+          retention-days: 1
