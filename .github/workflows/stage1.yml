@@ -566,7 +566,7 @@ jobs:
           "$BT/apksigner" verify --verbose brave-beta-v1.apk
           rm -f release.jks
 
-          FINAL_MB=$(python3 -c 'import os; print(f"{os.path.getsize(\"brave-beta-v1.apk\")/1048576:.2f} MB")')
+          FINAL_MB=$(python3 -c 'import os; print("{:.2f} MB".format(os.path.getsize("brave-beta-v1.apk")/1048576))')
           echo "  Final v1 APK Size: $FINAL_MB | zipalign -p 4: PASS | apksigner v1+v2: PASS" >> v1-report.txt
           cat v1-report.txt
 
