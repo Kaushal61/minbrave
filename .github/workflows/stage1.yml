@@ -4,9 +4,6 @@ on:
   push:
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   inspect-cromite:
     runs-on: ubuntu-latest
@@ -227,16 +224,17 @@ jobs:
           "$BT/apksigner" verify cromite-arm-untouched.apk
           rm -f release.jks
 
-      - name: Publish Report and Direct APK to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="cromite-inspect"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" cromite-inspect-report.txt cromite-arm-untouched.apk --clobber
-            gh release edit "$TAG" --notes-file cromite-inspect-report.txt
-          else
-            gh release create "$TAG" cromite-inspect-report.txt cromite-arm-untouched.apk \
-              --title "Cromite ARM32 Inspect Report + Untouched Signed APK" \
-              --notes-file cromite-inspect-report.txt
-          fi
+      - name: Upload Inspect Report (Actions Artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cromite-inspect-report
+          if-no-files-found: ignore
+          path: cromite-inspect-report.txt
+
+      - name: Upload Signed APK (Actions Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cromite-arm-untouched-apk
+          if-no-files-found: ignore
+          path: cromite-arm-untouched.apk
