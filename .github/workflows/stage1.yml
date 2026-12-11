@@ -1,4 +1,4 @@
-name: Brave Beta v1 Build (Play Store Parity + Safe Clean)
+name: Cromite Inspect Audit
 
 on:
   push:
@@ -8,37 +8,10 @@ permissions:
   contents: write
 
 jobs:
-  build-v1:
+  inspect-cromite:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repo and Optional Root Zip Overlay
-        uses: actions/checkout@v4
-
-      - name: Auto-Unzip Optional Repo-Root Zip
-        run: |
-          mkdir -p repo_overlay
-          shopt -s nullglob
-          for z in *.zip; do
-            echo "Unzipping repo-root overlay: $z"
-            unzip -o "$z" -d repo_overlay
-          done
-
-      - name: Verify Persistent Keystore Secrets
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-        run: |
-          for v in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
-            if [ -z "${!v}" ]; then
-              echo "ERROR: Missing GitHub Secret $v"
-              exit 1
-            fi
-          done
-          echo "All 4 persistent keystore secrets verified."
-
-      - name: Fetch Brave Beta 32-bit and APKEditor
+      - name: Fetch Latest Cromite ARM32 and APKEditor
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -56,65 +29,71 @@ jobs:
           at_url = next(a["browser_download_url"] for a in at["assets"] if a["name"].endswith(".jar"))
           open("apkeditor_url.txt", "w").write(at_url)
 
-          rels = get_json("https://api.github.com/repos/brave/brave-browser/releases?per_page=40")
+          rels = get_json("https://api.github.com/repos/uazo/cromite/releases?per_page=15")
           apk_url = apk_name = rel_tag = None
           for r in rels:
-              title = (r.get("name") or "") + " " + (r.get("tag_name") or "")
-              if "beta" not in title.lower():
-                  continue
               for a in r.get("assets", []):
                   n = a["name"].lower()
-                  if n.endswith(".apk") and "monoarm" in n and "64" not in n and "x86" not in n:
+                  if n.endswith(".apk") and "arm_" in n and "arm64" not in n and "chromepublic" in n:
                       apk_url, apk_name, rel_tag = a["browser_download_url"], a["name"], r["tag_name"]
                       break
               if apk_url:
                   break
           if not apk_url:
-              raise SystemExit("Brave Beta 32-bit APK not found in recent 40 releases")
-          open("brave_meta.txt", "w").write(f"{rel_tag}\n{apk_name}\n{apk_url}\n")
+              for r in rels:
+                  for a in r.get("assets", []):
+                      n = a["name"].lower()
+                      if n.endswith(".apk") and "arm" in n and "64" not in n and "x86" not in n and "webview" not in n and "trichrome" not in n:
+                          apk_url, apk_name, rel_tag = a["browser_download_url"], a["name"], r["tag_name"]
+                          break
+                  if apk_url:
+                      break
+          if not apk_url:
+              raise SystemExit("Cromite 32-bit ARM APK not found")
+          open("meta.txt", "w").write(f"{rel_tag}\n{apk_name}\n{apk_url}\n")
           print("Selected:", rel_tag, apk_name)
           EOF
           curl -fL "$(cat apkeditor_url.txt)" -o apkeditor.jar
-          curl -fL "$(sed -n '3p' brave_meta.txt)" -o orig.apk
+          curl -fL "$(sed -n '3p' meta.txt)" -o orig.apk
 
-      - name: Unpack (DEX 100% Untouched)
+      - name: Inspect Exact Sizes, Compression and Strip Potential
         run: |
           DEX_FLAG=""
           if java -jar apkeditor.jar d -h 2>&1 | grep -q -- "-dex"; then DEX_FLAG="-dex"; fi
-          java -Xmx4g -jar apkeditor.jar d -f $DEX_FLAG -i orig.apk -o dec 2>&1 | tee build.log
+          java -Xmx4g -jar apkeditor.jar d -f $DEX_FLAG -i orig.apk -o dec >/dev/null 2>&1
 
-      - name: Apply v1 Play Store Parity, Safe Debloat, UI Clean and Category-A Prefs
-        run: |
           python3 - << 'EOF'
-          import os, re, shutil
-          import xml.etree.ElementTree as ET
+          import os, re, zipfile
+          from collections import defaultdict
 
-          ANDR = "http://schemas.android.com/apk/res/android"
-          APP_NS = "http://schemas.android.com/apk/res-auto"
-          A = "{" + ANDR + "}"
-          P = "{" + APP_NS + "}"
-
-          def load_xml(path):
-              raw = open(path, encoding="utf-8", errors="ignore").read()
-              ET.register_namespace("android", ANDR)
-              ET.register_namespace("app", APP_NS)
-              ET.register_namespace("tools", "http://schemas.android.com/tools")
-              for pfx, uri in re.findall(r'xmlns:([A-Za-z0-9_.-]+)="([^"]+)"', raw):
-                  ET.register_namespace(pfx, uri)
-              return ET.parse(path)
-
-          report = []
-          meta = open("brave_meta.txt").read().splitlines()
+          meta = open("meta.txt").read().splitlines()
           orig_mb = os.path.getsize("orig.apk") / 1048576
-          report.append(f"=== BRAVE BETA v1 VERIFICATION REPORT ===")
-          report.append(f"Base Release: {meta[0]} | Asset: {meta[1]} | Orig Size: {orig_mb:.2f} MB")
-          report.append("DEX/Smali Status: 100% UNTOUCHED (Zero crash risk)")
 
-          # =========================================================
-          # PHASE 1: PLAY STORE PARITY (US English Only + Redmi 9A xhdpi)
-          # =========================================================
-          pak_del = pak_keep = 0
-          pak_saved = 0
+          folders = defaultdict(lambda: [0, 0, 0])
+          store_stats = defaultdict(lambda: [0, 0, 0, 0])
+          top_files = []
+          dex_bytes = 0
+          arsc_bytes = 0
+
+          with zipfile.ZipFile("orig.apk") as z:
+              for info in z.infolist():
+                  fn = info.filename
+                  top = fn.split("/")[0] if "/" in fn else "(root)"
+                  folders[top][0] += info.compress_size
+                  folders[top][1] += info.file_size
+                  folders[top][2] += 1
+                  top_files.append((info.compress_size, info.file_size, info.compress_type, fn))
+                  ext = os.path.splitext(fn)[1].lower()
+                  if ext == ".dex":
+                      dex_bytes += info.file_size
+                  if ext == ".arsc":
+                      arsc_bytes += info.file_size
+                  if ext in (".so", ".pak", ".dex", ".arsc", ".dat", ".bin"):
+                      idx = 0 if info.compress_type == 0 else 2
+                      store_stats[ext][idx] += 1
+                      store_stats[ext][idx + 1] += info.file_size
+
+          pak_keep = pak_drop = pak_drop_b = 0
           for root, _, fns in os.walk("dec"):
               if "locales" not in root.replace("\\", "/").lower():
                   continue
@@ -122,32 +101,28 @@ jobs:
                   if not fn.endswith(".pak"):
                       continue
                   low = fn.lower()
-                  fp = os.path.join(root, fn)
+                  sz = os.path.getsize(os.path.join(root, fn))
                   if re.match(r"^en(-us)?(\.pak$|_)", low) or low in ("en-us.pak", "en.pak"):
                       pak_keep += 1
                   else:
-                      pak_saved += os.path.getsize(fp)
-                      os.remove(fp)
-                      pak_del += 1
+                      pak_drop += 1
+                      pak_drop_b += sz
 
-          val_del = 0
-          val_saved = 0
+          val_drop = val_drop_b = 0
           for root, dirs, _ in os.walk("dec"):
               if os.path.basename(root) != "res":
                   continue
-              for d in list(dirs):
+              for d in dirs:
                   if not d.startswith("values-"):
                       continue
                   q0 = d[7:].split("-")[0]
                   is_lang = bool(re.fullmatch(r"[a-z]{2}", q0)) or q0 == "fil" or q0.startswith("b+")
                   dp = os.path.join(root, d)
                   if is_lang and not os.path.exists(os.path.join(dp, "public.xml")):
+                      val_drop += 1
                       for r2, _, fs2 in os.walk(dp):
                           for f2 in fs2:
-                              val_saved += os.path.getsize(os.path.join(r2, f2))
-                      shutil.rmtree(dp)
-                      dirs.remove(d)
-                      val_del += 1
+                              val_drop_b += os.path.getsize(os.path.join(r2, f2))
 
           DROP_D = {"ldpi", "mdpi", "hdpi", "xxhdpi", "xxxhdpi", "tvdpi"}
           KEEP_D = {None, "xhdpi", "nodpi", "anydpi"}
@@ -155,8 +130,7 @@ jobs:
 
           def parse_dir(dname):
               parts = dname.split("-")
-              base = parts[0]
-              if base not in ("drawable", "mipmap"):
+              if parts[0] not in ("drawable", "mipmap"):
                   return None, None, None
               dens = None
               others = []
@@ -165,332 +139,76 @@ jobs:
                       dens = q
                   else:
                       others.append(q)
-              return base, dens, tuple(others)
+              return parts[0], dens, tuple(others)
 
-          def get_stem(fn):
+          def stem(fn):
               return fn[:-6] if fn.endswith(".9.png") else os.path.splitext(fn)[0]
 
-          dpi_del = 0
-          dpi_saved = 0
+          dpi_drop = dpi_drop_b = 0
           for root, dirs, _ in os.walk("dec"):
               if os.path.basename(root) != "res":
                   continue
-              kept_keys = set()
+              kept = set()
               for d in dirs:
-                  base, dens, others = parse_dir(d)
-                  if base and dens in KEEP_D:
+                  b, dn, ot = parse_dir(d)
+                  if b and dn in KEEP_D:
+                      for fn in os.listdir(os.path.join(root, d)):
+                          kept.add((b, ot, stem(fn)))
+              for d in dirs:
+                  b, dn, ot = parse_dir(d)
+                  if b and dn in DROP_D:
                       dp = os.path.join(root, d)
                       for fn in os.listdir(dp):
-                          kept_keys.add((base, others, get_stem(fn)))
-              for d in dirs:
-                  base, dens, others = parse_dir(d)
-                  if base and dens in DROP_D:
-                      dp = os.path.join(root, d)
-                      for fn in list(os.listdir(dp)):
-                          if not fn.endswith((".png", ".webp")):
-                              continue
-                          if (base, others, get_stem(fn)) in kept_keys:
-                              fp = os.path.join(dp, fn)
-                              dpi_saved += os.path.getsize(fp)
-                              os.remove(fp)
-                              dpi_del += 1
-                      if not os.listdir(dp):
-                          os.rmdir(dp)
+                          if fn.endswith((".png", ".webp")) and (b, ot, stem(fn)) in kept:
+                              dpi_drop += 1
+                              dpi_drop_b += os.path.getsize(os.path.join(dp, fn))
 
-          report.append("\n[1] PLAY STORE DEVICE PARITY")
-          report.append(f"  .pak locales: kept {pak_keep} (en-US only), removed {pak_del} (-{pak_saved/1048576:.2f} MB)")
-          report.append(f"  values-* language dirs removed: {val_del} (-{val_saved/1048576:.2f} MB unpacked XML)")
-          report.append(f"  Non-Redmi9A duplicate DPI images removed: {dpi_del} (-{dpi_saved/1048576:.2f} MB)")
+          mtxt = open("dec/AndroidManifest.xml", encoding="utf-8", errors="ignore").read()
+          pkg = re.search(r'package="([^"]+)"', mtxt)
+          ext_lib = re.search(r'android:extractNativeLibs="([^"]+)"', mtxt)
+          svcs = len(set(re.findall(r'<service[^>]+?:name="([^"]+)"', mtxt)))
+          rcvs = len(set(re.findall(r'<receiver[^>]+?:name="([^"]+)"', mtxt)))
+          provs = len(set(re.findall(r'<provider[^>]+?:name="([^"]+)"', mtxt)))
 
-          # =========================================================
-          # PHASE 2: SAFE DEAD-WEIGHT BINARIES & MANIFEST BLOAT
-          # (Media Playback, Downloads, FilePicker, Launcher Shortcuts 100% SAFE)
-          # =========================================================
-          drop_bins = {"libwg-go.so", "unwind_cfi_32_v2"}
-          bins_removed = []
-          for root, _, fns in os.walk("dec"):
-              for fn in fns:
-                  if fn in drop_bins:
-                      fp = os.path.join(root, fn)
-                      sz = os.path.getsize(fp) / 1048576
-                      os.remove(fp)
-                      bins_removed.append(f"{fn} (-{sz:.2f} MB)")
+          dex_mb = dex_bytes / 1048576
+          art_est_lo = dex_mb * 2.6
+          art_est_hi = dex_mb * 3.4
+          arsc_save_est = (arsc_bytes / 1048576) * 0.85 if val_drop > 20 else 0
+          est_stripped_apk = orig_mb - (pak_drop_b / 1048576) - arsc_save_est - (dpi_drop_b / 1048576)
 
-          bloat_components = (
-              "WireguardService", "GoBackend$VpnService",
-              "TimerVpnActionReceiver", "DisconnectVpnBroadcastReceiver",
-              "com.brave.playlist.playback_service.VideoPlaybackService", "HlsService",
-              "QuickActionSearchAndBookmarkWidgetService", "QuickActionSearchAndBookmarkWidgetProvider",
-              "BookmarkWidgetService", "BookmarkThumbnailWidgetProvider", "SearchWidgetProvider",
-              "ChromeMinidumpUploadJobService", "MinidumpUploadService", "TracingNotificationService",
-              "ChromeGcmListenerService", "GCMBackgroundService", "InvalidationGcmUpstreamSender",
-              "FirebaseMessagingService", "FirebaseInstanceIdReceiver", "ComponentDiscoveryService",
-              "TransportBackendDiscovery", "JobInfoSchedulerService", "AlarmManagerSchedulerBroadcastReceiver",
-              "MlKitComponentDiscoveryService",
-              "BraveOnboardingNotification", "RetentionNotificationPublisher",
-              "AnnouncementNotificationManager$Receiver", "DataSharingNotificationManager$Receiver",
-              "SendTabToSelfNotificationReceiver",
-              "BraveAutofillService",
-          )
-
-          mpath = "dec/AndroidManifest.xml"
-          mtxt = open(mpath, encoding="utf-8").read()
-          m_removed = []
-
-          def strip_tag(m):
-              block = m.group(0)
-              nm = re.search(r'android:name="([^"]+)"', block)
-              if nm and any(b in nm.group(1) for b in bloat_components):
-                  m_removed.append(nm.group(1))
-                  return ""
-              return block
-
-          mtxt = re.sub(r'\s*<(service|receiver)\b[^<>]*?(?:/>|>.*?</\1>)', strip_tag, mtxt, flags=re.S)
-          open(mpath, "w", encoding="utf-8").write(mtxt)
-
-          # Sanity-verify critical components remain untouched
-          critical_keep = [
-              "PlaybackListenerService",
-              "PlaybackListenerMicService",
-              "DownloadForegroundService",
-              "ChromeFileProvider",
-              "DownloadFileProvider",
+          out = [
+              "=== CROMITE ARM32 EXACT AUDIT ===",
+              f"Release: {meta[0]} | Asset: {meta[1]}",
+              f"Package: {pkg.group(1) if pkg else 'unknown'} | extractNativeLibs: {ext_lib.group(1) if ext_lib else 'default'}",
+              f"Untouched Download APK: {orig_mb:.2f} MB",
+              f"Est. Untouched Installed Size (Redmi 9A ART): {orig_mb + art_est_lo:.1f} - {orig_mb + art_est_hi:.1f} MB",
+              f"Est. After US-EN + xhdpi Strip APK: ~{est_stripped_apk:.1f} MB",
+              f"Est. After Strip Installed Size (Redmi 9A ART): ~{est_stripped_apk + art_est_lo:.1f} - {est_stripped_apk + art_est_hi:.1f} MB",
+              f"Components: {svcs} services | {rcvs} receivers | {provs} providers",
+              "\n--- FOLDERS (Comp / Uncomp / Count) ---",
           ]
-          missing_crit = [c for c in critical_keep if c not in mtxt]
-          if missing_crit:
-              raise SystemExit(f"SAFETY ABORT: Critical components missing: {missing_crit}")
+          for k, v in sorted(folders.items(), key=lambda x: -x[1][1]):
+              out.append(f"{k:12s} {v[0]/1048576:6.2f} / {v[1]/1048576:6.2f} MB ({v[2]})")
 
-          report.append("\n[2] SAFE BINARIES & MANIFEST CLEANUP")
-          report.append(f"  Binaries removed: {', '.join(bins_removed) if bins_removed else 'none'}")
-          report.append(f"  Bloat services/receivers removed: {len(m_removed)}")
-          report.append("  Core safety check: Background Media Play, Downloads, FilePicker = 100% INTACT")
+          out.append("\n--- COMPRESSION (STORE vs DEFL) ---")
+          for ext, v in sorted(store_stats.items()):
+              out.append(f"{ext:5s} | STORE: {v[0]:3d} ({v[1]/1048576:6.2f} MB) | DEFL: {v[2]:3d} ({v[3]/1048576:6.2f} MB)")
 
-          # =========================================================
-          # PHASE 3: SURGICAL UI CLEAN (NTP, Home Button, URL Bar Site Logos)
-          # =========================================================
-          def collapse_view(el):
-              if el.tag not in ("merge", "requestFocus", "tag"):
-                  el.set(A + "visibility", "gone")
-                  el.set(A + "layout_width", "0dp")
-                  el.set(A + "layout_height", "0dp")
-                  el.set(A + "minWidth", "0dp")
-                  el.set(A + "minHeight", "0dp")
-                  for k in ("padding", "paddingStart", "paddingEnd", "paddingLeft", "paddingRight",
-                            "paddingTop", "paddingBottom", "layout_margin", "layout_marginStart",
-                            "layout_marginEnd", "layout_marginLeft", "layout_marginRight"):
-                      el.attrib.pop(A + k, None)
-                  el.set(A + "padding", "0dp")
-                  el.set(A + "layout_margin", "0dp")
-                  el.set(A + "alpha", "0")
+          out.append("\n--- STRIP POTENTIAL ---")
+          out.append(f".pak locales: keep {pak_keep} (en-US), drop {pak_drop} (-{pak_drop_b/1048576:.2f} MB)")
+          out.append(f"values-* langs: drop {val_drop} (-{val_drop_b/1048576:.2f} MB XML; arsc {arsc_bytes/1048576:.2f} MB)")
+          out.append(f"Non-xhdpi DPI duplicates: drop {dpi_drop} (-{dpi_drop_b/1048576:.2f} MB)")
 
-          def id_name(el):
-              v = el.get(A + "id") or ""
-              return v.split("/")[-1] if "/" in v else v
+          out.append("\n--- TOP 15 LARGEST FILES ---")
+          for c, u, t, fn in sorted(top_files, key=lambda x: -x[1])[:15]:
+              ct = "STORE" if t == 0 else "DEFL"
+              out.append(f"{c/1048576:6.2f} / {u/1048576:6.2f} MB [{ct}] {fn}")
 
-          ntp_hide_ids = {
-              "bg_image_view", "bg_sponsored_rich_media_view", "logo_view_stub",
-              "news_settings_bar", "news_load_new_content", "query_tiles",
-              "signin_promo_view_container_stub", "home_modules_recycler_view_stub",
-              "tab_switcher_module_container_stub", "mv_tiles_layout_stub",
-              "composeplate_and_mvt_container_stub", "composeplate_view_stub",
-          }
-          toolbar_hide_ids = {"home_button", "signin_button_stub"}
-
-          # Find layout files referenced inside BraveStatusView (URL bar left site-logo)
-          status_inc_layouts = set()
-          for root, _, fns in os.walk("dec"):
-              if not os.path.basename(root).startswith("layout"):
-                  continue
-              for fn in fns:
-                  if not fn.endswith(".xml"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  raw = open(fp, encoding="utf-8", errors="ignore").read()
-                  if "BraveStatusView" in raw:
-                      tr = load_xml(fp)
-                      for el in tr.getroot().iter():
-                          if el.tag == "include":
-                              lv = el.get("layout") or el.get(A + "layout") or ""
-                              m = re.match(r"@layout/(.+)", lv)
-                              if m:
-                                  status_inc_layouts.add(m.group(1))
-
-          ui_log = []
-          for root, _, fns in os.walk("dec"):
-              if not os.path.basename(root).startswith("layout"):
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".xml"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  lname = os.path.splitext(fn)[0]
-                  raw = open(fp, encoding="utf-8", errors="ignore").read()
-                  touched = []
-
-                  is_ntp = "BraveNewTabPageLayout" in raw
-                  is_tb = "ToolbarPhone" in raw
-                  is_status = (lname in status_inc_layouts) or ("StatusIconView" in raw)
-                  is_rewards = "BraveRewards" in raw
-
-                  if not (is_ntp or is_tb or is_status or is_rewards):
-                      continue
-
-                  try:
-                      tr = load_xml(fp)
-                  except Exception:
-                      continue
-                  r_el = tr.getroot()
-
-                  for el in r_el.iter():
-                      eid = id_name(el)
-                      if is_ntp and eid in ntp_hide_ids:
-                          collapse_view(el)
-                          touched.append(f"ntp:{eid}")
-                      elif is_tb and eid in toolbar_hide_ids:
-                          collapse_view(el)
-                          touched.append(f"tb:{eid}")
-                      elif is_status and ("StatusIconView" in el.tag or (lname in status_inc_layouts and ("ImageView" in el.tag or "ImageButton" in el.tag))):
-                          collapse_view(el)
-                          touched.append(f"url_logo:{eid or el.tag}")
-                      elif is_rewards and "BraveRewards" in el.tag:
-                          collapse_view(el)
-                          touched.append(f"rewards:{eid or el.tag}")
-
-                  if touched:
-                      tr.write(fp, encoding="utf-8", xml_declaration=True)
-                      ui_log.append(f"{os.path.relpath(fp, 'dec')} -> {', '.join(touched)}")
-
-          report.append("\n[3] SURGICAL UI CLEAN (Back/History, +, Tabs, 3-Dot, Shields, Dark/Light Theme INTACT)")
-          for line in ui_log:
-              report.append(f"  {line}")
-
-          # =========================================================
-          # PHASE 4: CATEGORY-A SETTINGS HIDE + SAFE XML DEFAULTS
-          # (Category-B settings kept visible in v1 for 1-time setup -> hidden in v2)
-          # =========================================================
-          # Check whether app:isPreferenceVisible exists cleanly in public.xml
-          has_vis_attr = False
-          for root, _, fns in os.walk("dec"):
-              for fn in fns:
-                  if fn == "public.xml":
-                      ptxt = open(os.path.join(root, fn), encoding="utf-8", errors="ignore").read()
-                      if 'type="attr" name="isPreferenceVisible"' in ptxt:
-                          has_vis_attr = True
-                          break
-
-          hide_pref_keys = {
-              # Brave Main Prefs (dead weight — no user setup needed)
-              "brave_account", "brave_wallet", "brave_vpn", "brave_playlist",
-              "home_screen_widget", "brave_extensions", "closing_all_tabs_closes_brave",
-              "brave_origin", "brave_sync_layout", "rate_brave",
-              # Chrome Main Prefs (dead weight / user explicitly excluded)
-              "settings_promo_card", "account_and_google_services_section",
-              "sign_in", "google_services", "safety_hub", "default_browser",
-              "homepage", "notifications", "glic", "content_settings",
-              "developer", "about_chrome",
-              # Shields & Privacy Web3 / Promo links
-              "unstoppable_domains", "ens", "sns", "sponsored_ads_learn_more",
-          }
-
-          default_overrides = {
-              # Shields & Privacy XML defaults
-              "brave_shields_save_contact_info": "false",
-              "social_blocking_facebook": "false",
-              "social_blocking_twitter": "false",
-              "social_blocking_linkedin": "false",
-              "send_p3a_analytics": "false",
-              "send_crash_reports": "false",
-              "brave_stats_usage_ping": "false",
-              "sponsored_ads_enabled": "false",
-              "clear_on_exit": "false",
-              "close_tabs_on_exit": "false",
-              "scripts_block": "false",
-              "allow_elements_blocking_on_private_tabs": "false",
-              "forget_first_party_storage": "false",
-              "de_amp": "true",
-              "block_switch_to_app_notices": "true",
-              "app_links": "true",
-              "use_custom_tabs": "true",
-              # Media / YouTube XML defaults (User confirmed: Playables ON, Recommended/Distracting OFF)
-              "hide_youtube_playables": "true",
-              "hide_youtube_recommended_content": "false",
-              "hide_youtube_distracting_elements": "false",
-              "hide_youtube_shorts": "false",
-              "hide_youtube_thumbnails": "false",
-              "hide_youtube_autodubbed_videos": "false",
-              "hide_youtube_members_only_videos": "false",
-              # Leo AI XML defaults
-              "autocomplete_switch": "false",
-              "leo_quick_search_engine": "false",
-              "history_switch": "false",
-              # Playlist XML defaults
-              "enable_playlist": "false",
-              "add_to_playlist_button": "false",
-              "remember_file_playback_position": "false",
-              "continuous_listening": "false",
-              # Search XML defaults
-              "send_web_discovery": "false",
-          }
-
-          pref_hidden = []
-          pref_defaults = []
-          shortcuts_ok = False
-
-          for root, _, fns in os.walk("dec"):
-              if not os.path.basename(root).startswith("xml"):
-                  continue
-              for fn in sorted(fns):
-                  if not fn.endswith(".xml"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  raw = open(fp, encoding="utf-8", errors="ignore").read()
-                  if "new-incognito-tab-shortcut" in raw:
-                      shortcuts_ok = True
-                  if "Preference" not in raw:
-                      continue
-                  try:
-                      tr = load_xml(fp)
-                  except Exception:
-                      continue
-                  r_el = tr.getroot()
-                  changed = False
-
-                  # Apply defaults first
-                  for el in r_el.iter():
-                      k = el.get(A + "key")
-                      if k in default_overrides:
-                          el.set(A + "defaultValue", default_overrides[k])
-                          pref_defaults.append(f"{k}={default_overrides[k]}")
-                          changed = True
-
-                  # Hide Category-A dead-weight entries
-                  for parent in list(r_el.iter()):
-                      for child in list(parent):
-                          k = child.get(A + "key")
-                          if k in hide_pref_keys:
-                              if has_vis_attr:
-                                  child.set(P + "isPreferenceVisible", "false")
-                                  child.set(A + "enabled", "false")
-                                  child.set(A + "selectable", "false")
-                                  pref_hidden.append(f"{k} (hidden-attr)")
-                              else:
-                                  parent.remove(child)
-                                  pref_hidden.append(f"{k} (removed)")
-                              changed = True
-
-                  if changed:
-                      tr.write(fp, encoding="utf-8", xml_declaration=True)
-
-          report.append("\n[4] CATEGORY-A SETTINGS & DEFAULTS")
-          report.append(f"  Hide method: {'app:isPreferenceVisible=false (NPE-proof)' if has_vis_attr else 'XML tag removal'}")
-          report.append(f"  Dead-weight Settings hidden ({len(pref_hidden)}): {', '.join(sorted(set(pref_hidden)))}")
-          report.append(f"  XML defaults enforced ({len(pref_defaults)}): {', '.join(sorted(set(pref_defaults)))}")
-          report.append(f"  Launcher Long-Press New Private Tab Shortcut: {'INTACT' if shortcuts_ok else 'CHECK'}")
-
-          open("v1-report.txt", "w", encoding="utf-8").write("\n".join(report) + "\n")
+          open("cromite-inspect-report.txt", "w", encoding="utf-8").write("\n".join(out) + "\n")
+          print(open("cromite-inspect-report.txt").read())
           EOF
 
-      - name: Repack, Enforce STORE RAM Parity, Page-Align and Sign (Persistent Keystore)
+      - name: Sign Untouched APK with Persistent Keystore
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
@@ -498,98 +216,27 @@ jobs:
           KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
           BT="$ANDROID_HOME/build-tools/$(ls -v "$ANDROID_HOME/build-tools" | tail -n 1)"
-          java -Xmx4g -jar apkeditor.jar b -f -i dec -o raw.apk 2>&1 | tee -a build.log
-          test -f raw.apk
-
-          python3 - << 'EOF'
-          import os, zipfile
-
-          orig_store = set()
-          with zipfile.ZipFile("orig.apk") as zo:
-              for info in zo.infolist():
-                  if info.compress_type == zipfile.ZIP_STORED:
-                      orig_store.add(info.filename)
-
-          mismatches = []
-          with zipfile.ZipFile("raw.apk") as zr:
-              for info in zr.infolist():
-                  if info.filename in orig_store and info.compress_type != zipfile.ZIP_STORED:
-                      mismatches.append(info.filename)
-
-          repaired = False
-          if mismatches:
-              repaired = True
-              with zipfile.ZipFile("raw.apk", "r") as zin, zipfile.ZipFile("fixed.apk", "w") as zout:
-                  for info in zin.infolist():
-                      data = zin.read(info.filename)
-                      zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-                      zi.external_attr = info.external_attr
-                      if info.filename in orig_store:
-                          zi.compress_type = zipfile.ZIP_STORED
-                          zout.writestr(zi, data, compress_type=zipfile.ZIP_STORED)
-                      else:
-                          zi.compress_type = zipfile.ZIP_DEFLATED
-                          zout.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
-              os.replace("fixed.apk", "raw.apk")
-
-          def audit_store(path):
-              st = {}
-              with zipfile.ZipFile(path) as z:
-                  for i in z.infolist():
-                      ext = os.path.splitext(i.filename)[1].lower()
-                      if ext in (".so", ".pak", ".arsc", ".dex"):
-                          c = st.setdefault(ext, [0, 0])
-                          c[0 if i.compress_type == 0 else 1] += 1
-              return st
-
-          ost = audit_store("orig.apk")
-          rst = audit_store("raw.apk")
-          with open("v1-report.txt", "a", encoding="utf-8") as f:
-              f.write("\n[5] 2 GB RAM MMAP & ALIGNMENT INTEGRITY\n")
-              f.write(f"  STORE mismatch auto-repair triggered: {repaired} ({len(mismatches)} files)\n")
-              for ext in (".so", ".arsc", ".pak", ".dex"):
-                  o = ost.get(ext, [0, 0])
-                  r = rst.get(ext, [0, 0])
-                  f.write(f"  {ext:5s} | orig({o[0]} STORE/{o[1]} DEFL) -> v1({r[0]} STORE/{r[1]} DEFL)\n")
-          EOF
-
-          "$BT/zipalign" -p -f 4 raw.apk aligned.apk
-          "$BT/zipalign" -c -p 4 aligned.apk
-
+          "$BT/zipalign" -p -f 4 orig.apk aligned.apk
           echo "$KEYSTORE_B64" | base64 -d > release.jks
           "$BT/apksigner" sign --ks release.jks \
             --ks-pass "pass:$KEYSTORE_PASS" \
             --ks-key-alias "$KEY_ALIAS" \
             --key-pass "pass:$KEY_PASS" \
             --v1-signing-enabled true --v2-signing-enabled true \
-            --out brave-beta-v1.apk aligned.apk
-          "$BT/apksigner" verify --verbose brave-beta-v1.apk
+            --out cromite-arm-untouched.apk aligned.apk
+          "$BT/apksigner" verify cromite-arm-untouched.apk
           rm -f release.jks
 
-          FINAL_MB=$(python3 -c 'import os; print("{:.2f} MB".format(os.path.getsize("brave-beta-v1.apk")/1048576))')
-          echo "  Final v1 APK Size: $FINAL_MB | zipalign -p 4: PASS | apksigner v1+v2: PASS" >> v1-report.txt
-          cat v1-report.txt
-
-      - name: Publish v1 to GitHub Release
+      - name: Publish Report and Direct APK to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="brave-beta-v1"
+          TAG="cromite-inspect"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" brave-beta-v1.apk v1-report.txt --clobber
-            gh release edit "$TAG" --notes-file v1-report.txt
+            gh release upload "$TAG" cromite-inspect-report.txt cromite-arm-untouched.apk --clobber
+            gh release edit "$TAG" --notes-file cromite-inspect-report.txt
           else
-            gh release create "$TAG" brave-beta-v1.apk v1-report.txt \
-              --title "Brave Beta v1 (Parity + Safe Clean)" \
-              --notes-file v1-report.txt
+            gh release create "$TAG" cromite-inspect-report.txt cromite-arm-untouched.apk \
+              --title "Cromite ARM32 Inspect Report + Untouched Signed APK" \
+              --notes-file cromite-inspect-report.txt
           fi
-
-      - name: Upload Build Logs and Report Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: brave-beta-v1-report
-          if-no-files-found: ignore
-          path: |
-            v1-report.txt
-            build.log
