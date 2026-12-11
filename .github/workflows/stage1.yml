@@ -1,11 +1,11 @@
-name: Cromite Inspect Audit
+name: Cromite UI & Settings Text Audit
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  inspect-cromite:
+  audit-ui:
     runs-on: ubuntu-latest
     steps:
       - name: Fetch Latest Cromite ARM32 and APKEditor
@@ -37,204 +37,206 @@ jobs:
               if apk_url:
                   break
           if not apk_url:
-              for r in rels:
-                  for a in r.get("assets", []):
-                      n = a["name"].lower()
-                      if n.endswith(".apk") and "arm" in n and "64" not in n and "x86" not in n and "webview" not in n and "trichrome" not in n:
-                          apk_url, apk_name, rel_tag = a["browser_download_url"], a["name"], r["tag_name"]
-                          break
-                  if apk_url:
-                      break
-          if not apk_url:
-              raise SystemExit("Cromite 32-bit ARM APK not found")
+              raise SystemExit("Cromite ARM32 APK not found")
           open("meta.txt", "w").write(f"{rel_tag}\n{apk_name}\n{apk_url}\n")
           print("Selected:", rel_tag, apk_name)
           EOF
           curl -fL "$(cat apkeditor_url.txt)" -o apkeditor.jar
           curl -fL "$(sed -n '3p' meta.txt)" -o orig.apk
 
-      - name: Inspect Exact Sizes, Compression and Strip Potential
+      - name: Unpack and Extract Readable UI, Menus & Settings
         run: |
           DEX_FLAG=""
           if java -jar apkeditor.jar d -h 2>&1 | grep -q -- "-dex"; then DEX_FLAG="-dex"; fi
           java -Xmx4g -jar apkeditor.jar d -f $DEX_FLAG -i orig.apk -o dec >/dev/null 2>&1
 
           python3 - << 'EOF'
-          import os, re, zipfile
-          from collections import defaultdict
+          import os, re, struct, zipfile
+          import xml.etree.ElementTree as ET
 
           meta = open("meta.txt").read().splitlines()
-          orig_mb = os.path.getsize("orig.apk") / 1048576
 
-          folders = defaultdict(lambda: [0, 0, 0])
-          store_stats = defaultdict(lambda: [0, 0, 0, 0])
-          top_files = []
-          dex_bytes = 0
-          arsc_bytes = 0
-
-          with zipfile.ZipFile("orig.apk") as z:
-              for info in z.infolist():
-                  fn = info.filename
-                  top = fn.split("/")[0] if "/" in fn else "(root)"
-                  folders[top][0] += info.compress_size
-                  folders[top][1] += info.file_size
-                  folders[top][2] += 1
-                  top_files.append((info.compress_size, info.file_size, info.compress_type, fn))
-                  ext = os.path.splitext(fn)[1].lower()
-                  if ext == ".dex":
-                      dex_bytes += info.file_size
-                  if ext == ".arsc":
-                      arsc_bytes += info.file_size
-                  if ext in (".so", ".pak", ".dex", ".arsc", ".dat", ".bin"):
-                      idx = 0 if info.compress_type == 0 else 2
-                      store_stats[ext][idx] += 1
-                      store_stats[ext][idx + 1] += info.file_size
-
-          pak_keep = pak_drop = pak_drop_b = 0
+          # 1. Load default English string table for human-readable labels
+          smap = {}
           for root, _, fns in os.walk("dec"):
-              if "locales" not in root.replace("\\", "/").lower():
+              if os.path.basename(root) != "values":
                   continue
               for fn in fns:
-                  if not fn.endswith(".pak"):
+                  if not fn.endswith(".xml"):
                       continue
-                  low = fn.lower()
-                  sz = os.path.getsize(os.path.join(root, fn))
-                  if re.match(r"^en(-us)?(\.pak$|_)", low) or low in ("en-us.pak", "en.pak"):
-                      pak_keep += 1
-                  else:
-                      pak_drop += 1
-                      pak_drop_b += sz
+                  fp = os.path.join(root, fn)
+                  try:
+                      for el in ET.parse(fp).getroot():
+                          if el.tag == "string" and el.get("name"):
+                              txt = "".join(el.itertext()).strip().replace("\n", " ")
+                              txt = re.sub(r"\s+", " ", txt)
+                              smap[el.get("name")] = txt
+                  except Exception:
+                      pass
 
-          val_drop = val_drop_b = 0
-          for root, dirs, _ in os.walk("dec"):
-              if os.path.basename(root) != "res":
-                  continue
-              for d in dirs:
-                  if not d.startswith("values-"):
-                      continue
-                  q0 = d[7:].split("-")[0]
-                  is_lang = bool(re.fullmatch(r"[a-z]{2}", q0)) or q0 == "fil" or q0.startswith("b+")
-                  dp = os.path.join(root, d)
-                  if is_lang and not os.path.exists(os.path.join(dp, "public.xml")):
-                      val_drop += 1
-                      for r2, _, fs2 in os.walk(dp):
-                          for f2 in fs2:
-                              val_drop_b += os.path.getsize(os.path.join(r2, f2))
+          def res_str(val):
+              if not val:
+                  return ""
+              if val.startswith("@string/"):
+                  k = val[8:]
+                  return smap.get(k, val)
+              return val
 
-          DROP_D = {"ldpi", "mdpi", "hdpi", "xxhdpi", "xxxhdpi", "tvdpi"}
-          KEEP_D = {None, "xhdpi", "nodpi", "anydpi"}
-          ALL_D = DROP_D | {"xhdpi", "nodpi", "anydpi"}
+          def clean_tag(t):
+              return t.split("}")[-1] if "}" in t else t
 
-          def parse_dir(dname):
-              parts = dname.split("-")
-              if parts[0] not in ("drawable", "mipmap"):
-                  return None, None, None
-              dens = None
-              others = []
-              for q in parts[1:]:
-                  if q in ALL_D and dens is None:
-                      dens = q
-                  else:
-                      others.append(q)
-              return parts[0], dens, tuple(others)
-
-          def stem(fn):
-              return fn[:-6] if fn.endswith(".9.png") else os.path.splitext(fn)[0]
-
-          dpi_drop = dpi_drop_b = 0
-          for root, dirs, _ in os.walk("dec"):
-              if os.path.basename(root) != "res":
-                  continue
-              kept = set()
-              for d in dirs:
-                  b, dn, ot = parse_dir(d)
-                  if b and dn in KEEP_D:
-                      for fn in os.listdir(os.path.join(root, d)):
-                          kept.add((b, ot, stem(fn)))
-              for d in dirs:
-                  b, dn, ot = parse_dir(d)
-                  if b and dn in DROP_D:
-                      dp = os.path.join(root, d)
-                      for fn in os.listdir(dp):
-                          if fn.endswith((".png", ".webp")) and (b, ot, stem(fn)) in kept:
-                              dpi_drop += 1
-                              dpi_drop_b += os.path.getsize(os.path.join(dp, fn))
-
-          mtxt = open("dec/AndroidManifest.xml", encoding="utf-8", errors="ignore").read()
-          pkg = re.search(r'package="([^"]+)"', mtxt)
-          ext_lib = re.search(r'android:extractNativeLibs="([^"]+)"', mtxt)
-          svcs = len(set(re.findall(r'<service[^>]+?:name="([^"]+)"', mtxt)))
-          rcvs = len(set(re.findall(r'<receiver[^>]+?:name="([^"]+)"', mtxt)))
-          provs = len(set(re.findall(r'<provider[^>]+?:name="([^"]+)"', mtxt)))
-
-          dex_mb = dex_bytes / 1048576
-          art_est_lo = dex_mb * 2.6
-          art_est_hi = dex_mb * 3.4
-          arsc_save_est = (arsc_bytes / 1048576) * 0.85 if val_drop > 20 else 0
-          est_stripped_apk = orig_mb - (pak_drop_b / 1048576) - arsc_save_est - (dpi_drop_b / 1048576)
+          def get_attr(el, name):
+              for k, v in el.attrib.items():
+                  if k == name or k.endswith("}" + name):
+                      return v
+              return ""
 
           out = [
-              "=== CROMITE ARM32 EXACT AUDIT ===",
-              f"Release: {meta[0]} | Asset: {meta[1]}",
-              f"Package: {pkg.group(1) if pkg else 'unknown'} | extractNativeLibs: {ext_lib.group(1) if ext_lib else 'default'}",
-              f"Untouched Download APK: {orig_mb:.2f} MB",
-              f"Est. Untouched Installed Size (Redmi 9A ART): {orig_mb + art_est_lo:.1f} - {orig_mb + art_est_hi:.1f} MB",
-              f"Est. After US-EN + xhdpi Strip APK: ~{est_stripped_apk:.1f} MB",
-              f"Est. After Strip Installed Size (Redmi 9A ART): ~{est_stripped_apk + art_est_lo:.1f} - {est_stripped_apk + art_est_hi:.1f} MB",
-              f"Components: {svcs} services | {rcvs} receivers | {provs} providers",
-              "\n--- FOLDERS (Comp / Uncomp / Count) ---",
+              "=== CROMITE READABLE UI & SETTINGS AUDIT ===",
+              f"Release: {meta[0]} | Asset: {meta[1]} | Strings loaded: {len(smap)}",
           ]
-          for k, v in sorted(folders.items(), key=lambda x: -x[1][1]):
-              out.append(f"{k:12s} {v[0]/1048576:6.2f} / {v[1]/1048576:6.2f} MB ({v[2]})")
 
-          out.append("\n--- COMPRESSION (STORE vs DEFL) ---")
-          for ext, v in sorted(store_stats.items()):
-              out.append(f"{ext:5s} | STORE: {v[0]:3d} ({v[1]/1048576:6.2f} MB) | DEFL: {v[2]:3d} ({v[3]/1048576:6.2f} MB)")
+          # 2. Settings & Preferences (skip enterprise restrictions)
+          out.append("\n================ [1] SETTINGS & PREFERENCES ================")
+          for root, _, fns in os.walk("dec"):
+              if not os.path.basename(root).startswith("xml"):
+                  continue
+              for fn in sorted(fns):
+                  if not fn.endswith(".xml"):
+                      continue
+                  fp = os.path.join(root, fn)
+                  raw = open(fp, encoding="utf-8", errors="ignore").read()
+                  if "<restriction" in raw:
+                      continue
+                  if not any(w in raw for w in ("Preference", "shortcut")):
+                      continue
+                  try:
+                      tr = ET.parse(fp)
+                  except Exception:
+                      continue
+                  items = []
+                  for el in tr.getroot().iter():
+                      tag = clean_tag(el.tag)
+                      key = get_attr(el, "key") or get_attr(el, "shortcutId")
+                      title = res_str(get_attr(el, "title") or get_attr(el, "shortcutShortLabel"))
+                      summ = res_str(get_attr(el, "summary"))
+                      dval = get_attr(el, "defaultValue")
+                      frag = get_attr(el, "fragment")
+                      if key or title:
+                          parts = []
+                          if title:
+                              parts.append(f'"{title}"')
+                          if key:
+                              parts.append(f"key={key}")
+                          if dval:
+                              parts.append(f"def={dval}")
+                          if frag:
+                              parts.append(f"frag={frag.split('.')[-1]}")
+                          if summ and len(summ) <= 90:
+                              parts.append(f"({summ})")
+                          prefix = "[CAT]" if "Category" in tag else ("-" if "Switch" not in tag else "[SW]")
+                          items.append(f"  {prefix} " + " | ".join(parts))
+                  if items:
+                      out.append(f"\n--- {fn} ---")
+                      out.extend(items)
 
-          out.append("\n--- STRIP POTENTIAL ---")
-          out.append(f".pak locales: keep {pak_keep} (en-US), drop {pak_drop} (-{pak_drop_b/1048576:.2f} MB)")
-          out.append(f"values-* langs: drop {val_drop} (-{val_drop_b/1048576:.2f} MB XML; arsc {arsc_bytes/1048576:.2f} MB)")
-          out.append(f"Non-xhdpi DPI duplicates: drop {dpi_drop} (-{dpi_drop_b/1048576:.2f} MB)")
+          # 3. Menus (res/menu*)
+          out.append("\n================ [2] MENUS (res/menu) ================")
+          for root, _, fns in os.walk("dec"):
+              if not os.path.basename(root).startswith("menu"):
+                  continue
+              for fn in sorted(fns):
+                  if not fn.endswith(".xml"):
+                      continue
+                  fp = os.path.join(root, fn)
+                  try:
+                      tr = ET.parse(fp)
+                  except Exception:
+                      continue
+                  items = []
+                  for el in tr.getroot().iter():
+                      if clean_tag(el.tag) == "item":
+                          aid = get_attr(el, "id").replace("@id/", "")
+                          ttl = res_str(get_attr(el, "title"))
+                          items.append(f'  - "{ttl}" | id={aid}')
+                  if items:
+                      out.append(f"\n--- {fn} ---")
+                      out.extend(items)
 
-          out.append("\n--- TOP 15 LARGEST FILES ---")
-          for c, u, t, fn in sorted(top_files, key=lambda x: -x[1])[:15]:
-              ct = "STORE" if t == 0 else "DEFL"
-              out.append(f"{c/1048576:6.2f} / {u/1048576:6.2f} MB [{ct}] {fn}")
+          # 4. Key UI Layouts (Toolbar, URL Bar, NTP)
+          out.append("\n================ [3] TOOLBAR, URL BAR & NTP LAYOUTS ================")
+          ly_tags = ("ToolbarPhone", "LocationBarPhone", "StatusView", "StatusIconView", "NewTabPageLayout", "UrlBar")
+          for root, _, fns in os.walk("dec"):
+              if not os.path.basename(root).startswith("layout"):
+                  continue
+              for fn in sorted(fns):
+                  if not fn.endswith(".xml"):
+                      continue
+                  fp = os.path.join(root, fn)
+                  raw = open(fp, encoding="utf-8", errors="ignore").read()
+                  if not any(k in raw for k in ly_tags):
+                      continue
+                  try:
+                      tr = ET.parse(fp)
+                  except Exception:
+                      continue
+                  ids = []
+                  for el in tr.getroot().iter():
+                      aid = get_attr(el, "id").replace("@id/", "")
+                      if aid:
+                          ids.append(f"{clean_tag(el.tag).split('.')[-1]}:{aid}")
+                  if ids:
+                      out.append(f"\n--- {fn} ---")
+                      out.append("  " + ", ".join(ids[:45]))
 
-          open("cromite-inspect-report.txt", "w", encoding="utf-8").write("\n".join(out) + "\n")
-          print(open("cromite-inspect-report.txt").read())
+          # 5. DEX Scan: Cromite-Specific Settings, Adblock, Userscripts & 3-Dot Menu IDs
+          def dex_strings(data):
+              if len(data) < 112 or not data.startswith(b"dex\n"):
+                  return []
+              str_cnt, str_off = struct.unpack_from("<II", data, 56)
+              n = len(data)
+              res = []
+              for i in range(str_cnt):
+                  off = struct.unpack_from("<I", data, str_off + i * 4)[0]
+                  p = off
+                  while p < n and (data[p] & 0x80):
+                      p += 1
+                  p += 1
+                  end = data.find(b"\x00", p)
+                  if end < 0:
+                      end = n
+                  res.append(data[p:end].decode("utf-8", errors="ignore"))
+              return res
+
+          kw = re.compile(r"(cromite|bromite|adblock|userscript|always_incognito|exit_menu|bottom_toolbar|translate|tab_switcher|play_in_background)", re.I)
+          hits = set()
+          with zipfile.ZipFile("orig.apk") as z:
+              for fn in sorted(z.namelist()):
+                  if fn.endswith(".dex"):
+                      for s in dex_strings(z.read(fn)):
+                          if 4 <= len(s) <= 85 and kw.search(s) and not s.startswith(("http", "Lorg/chromium/third_party")):
+                              hits.add(s)
+
+          out.append(f"\n================ [4] CROMITE-SPECIFIC FEATURES (DEX: {len(hits)}) ================")
+          for h in sorted(hits)[:160]:
+              out.append(f"  {h}")
+
+          # 6. Manifest Services/Receivers (Compact List)
+          mtxt = open("dec/AndroidManifest.xml", encoding="utf-8", errors="ignore").read()
+          svcs = sorted(set(re.findall(r'<service[^>]+?:name="([^"]+)"', mtxt)))
+          rcvs = sorted(set(re.findall(r'<receiver[^>]+?:name="([^"]+)"', mtxt)))
+          out.append(f"\n================ [5] SERVICES ({len(svcs)}) & RECEIVERS ({len(rcvs)}) ================")
+          out.append("Services:\n  " + "\n  ".join(svcs))
+          out.append("Receivers:\n  " + "\n  ".join(rcvs))
+
+          open("cromite-ui-audit.txt", "w", encoding="utf-8").write("\n".join(out) + "\n")
+          print(f"Audit ready: {os.path.getsize('cromite-ui-audit.txt')/1024:.1f} KB")
           EOF
 
-      - name: Sign Untouched APK with Persistent Keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-        run: |
-          BT="$ANDROID_HOME/build-tools/$(ls -v "$ANDROID_HOME/build-tools" | tail -n 1)"
-          "$BT/zipalign" -p -f 4 orig.apk aligned.apk
-          echo "$KEYSTORE_B64" | base64 -d > release.jks
-          "$BT/apksigner" sign --ks release.jks \
-            --ks-pass "pass:$KEYSTORE_PASS" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASS" \
-            --v1-signing-enabled true --v2-signing-enabled true \
-            --out cromite-arm-untouched.apk aligned.apk
-          "$BT/apksigner" verify cromite-arm-untouched.apk
-          rm -f release.jks
-
-      - name: Upload Inspect Report (Actions Artifact)
+      - name: Upload Cromite UI Audit Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cromite-inspect-report
+          name: cromite-ui-audit
           if-no-files-found: ignore
-          path: cromite-inspect-report.txt
-
-      - name: Upload Signed APK (Actions Artifact)
-        uses: actions/upload-artifact@v4
-        with:
-          name: cromite-arm-untouched-apk
-          if-no-files-found: ignore
-          path: cromite-arm-untouched.apk
+          path: cromite-ui-audit.txt
